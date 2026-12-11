@@ -4,7 +4,6 @@
 #include <math.h>
 #include "stdbool.h"
 #include "stdint.h"
-#include "vqf6d.h"
 //-------------------------------------------------------------------------------------------
 // Definitions
 #define sampleFreqDef   100.0f          // sample frequency in Hz
@@ -26,7 +25,7 @@
 #define U1_POWER_ITERATIONS     8U
 #define U1_EPS                  1e-9f
 
-#define U2_Q1_STILL_RAD_S          0.08f
+#define U2_Q1_STILL_RAD_S          0.15f
 #define U2_MIN_GYRO_RAD_S          0.10f
 #define U2_MIN_SAMPLES             100U
 #define U2_CONFIDENCE_MIN          0.95f
@@ -35,35 +34,15 @@
 typedef struct
 {
 	float twist_angle, bending_angle;
-
-	float q1_acc, q1_pred,q1dot_pred;
-	float q2_acc, q2_bias;
-	float	q2_pred, q2dot_pred;
-	float dq2_gyro,dq2_corr;
-	float ePred_g1, ePred_g2;
-	float a1_norm, a2_norm, h2_norm, gyro1_norm, gyro2_norm;
-	
-	float P;	// Covariance  of Prediction
-	float Q;	// Covariance  of measurement
-	float q2_R;
-	float q2_Kq;
-	// Compensate linear acceleration IMU2
-	float r2[3];
-	float gyro2_prev[3];
-	float alpha2_f[3];
-	float a_dyn2[3];
-	float a_tan2[3];
-	float a_cent2[3];
-	float acc_comp[3];
-	float dyn_comp_gain;
-	uint8_t dyn_comp_initialized;
-	float c12;
-	float j1[3],j2[3];
-	float g10[3],g20[3],j12[3];
-	float g2_ref[3];
+	float q1_pred, q2_pred;
+	float qrel_zero[4], quat1_zero[4], quat2_zero[4];      // Quaternion relative at zero pose
+	float floating_angle;    // rad
+	uint8_t zero_valid;
+	uint8_t angle_valid;
+	float j1[3], j2[3], j12[3];
 	float invSampleFreq;
-	float lambda_q1, lambda_q2, Kq1, Kq2,w1,w2;
-	
+	float axis_error;
+	uint16_t zero_wait;
 }Estimator;
 
 typedef struct
@@ -88,21 +67,12 @@ typedef struct
 	uint8_t u2_locked;
 	uint8_t u2_compute_counter;
 	uint32_t u2_sample_count;
-		// Calib j12
-	float j12_num[3];
-	float j12_den;
-	uint32_t j12_count;
-	float j12[3];
-	float j12_gyro2_energy;
-	float j12_confidence;
-	float j12_scale;
-	uint8_t j12_valid;
-	float j12_motion;
 }CalibProcess;
 
 void InitEstimator(Estimator *est);
-void CompensateLinearAcc(Estimator *est, float *gyro2, float *gValue2);
-void ComputeAngles(Estimator *est, float *gyro1, float *gyro2, float *gValue1, float *gValue2);
+void EstimatorSetZero(Estimator *est,const float *quat1, const float *quat2);
+void ComputeAngles(Estimator *est, float *quat1, float *quat2);
+void ComputeAngles2Axis(Estimator *est, float *quat1, float *quat2);
 
 void InitCalibProcess(CalibProcess *calib);
 
@@ -111,11 +81,8 @@ void UpdateJointAxis1(CalibProcess *calib, const float *gyro);
 uint8_t ComputeJointAxis1(CalibProcess *calib); 
 
 void ResetJointAxis2(CalibProcess *calib);
-void UpdateJointAxis2(CalibProcess *calib, const float *gyro1, const float *gyro2);
+void UpdateJointAxis2(CalibProcess *calib, const float q1_dot, const float *gyro2);
 uint8_t ComputeJointAxis2(CalibProcess *calib);
-
-void ResetJ12Axis(CalibProcess *calib);
-void ComputeJ12Axis(CalibProcess *calib, float *gyro1, float *gyro2);
 
 #endif /*ESTIMATE_H*/
 

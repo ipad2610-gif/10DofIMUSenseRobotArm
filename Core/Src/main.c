@@ -21,19 +21,22 @@
 #include "dac.h"
 #include "i2c.h"
 #include "tim.h"
+#include "usb_device.h"
 #include "gpio.h"
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include <stdio.h>
 #include <string.h>
-#include "lsm6dsv_reg.h"
 #include "stdbool.h"
 #include "math.h"
-#include "vqf6d.h"
+#include "vqf9d.h"
 #include "Estimate.h"
 #include "utilzfunc.h"
-#include "MadgwickAHRS.h"
+#include "usbd_cdc_if.h"
+#include "mtb_bmx160.h"
+
+
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -51,6 +54,9 @@
 #define I2C2_SDA_PORT          GPIOB
 #define I2C2_SDA_PIN           GPIO_PIN_11	
 
+#define GYRO_CONST						 0.00053263f	
+#define ACC_CONST							 0.00119710f
+
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
@@ -60,17 +66,24 @@
 
 /* Private macro -------------------------------------------------------------*/
 /* USER CODE BEGIN PM */
-int32_t writeI2CReg(void *handle, uint8_t reg, const uint8_t *bufp, uint16_t len);
-int32_t readI2CReg(void *handle, uint8_t reg, uint8_t *bufp, uint16_t len);
-void delay_ms(uint32_t ms);
-void GetRawSensor(stmdev_ctx_t *dev_ctx,int16_t *acc_raw, int16_t *gyro_raw);
-void GetCorrectedSensor(stmdev_ctx_t *dev_ctx, float *corrected_acc, float *corrected_gyr, int16_t *gyr_offset);
-void ConfigureIMU(void);
+typedef struct
+{
+	int16_t offset[3];
+	float gain[3];
+}AccCalib;
+typedef struct
+{
+	float bias[3];
+	float A[3][3];
+}MagCalib;
+bool GetCorrectedSensor(mtb_bmx160_t *bmx, float *corrected_acc, float *corrected_gyr, float *corrected_mag, 
+												AccCalib accOffset, float *gyr_offset, MagCalib magOffset);
 HAL_StatusTypeDef I2C_BusRecovery(I2C_HandleTypeDef *I2Cx);
-void CalibGyro(void);
+void CalibIMU(void);
 int16_t test_angular_rate_raw[3];
-float min(float a,float b);
-float max(float a,float b);
+float theta = 0;
+//float min(float a,float b);
+//float max(float a,float b);
 
 
 
@@ -79,14 +92,14 @@ float max(float a,float b);
 /* Private variables ---------------------------------------------------------*/
 
 /* USER CODE BEGIN PV */
-uint8_t whoAmI1 = 0xFF;
-uint8_t whoAmI2 = 0xFF;
+uint8_t whoAmI1 = 0xFF, whoAmI2 = 0xFF;
 uint8_t rst = 0;
 uint8_t cnt1s = 0;
+uint8_t i2c_timeout = 0;
 static int32_t acc_raw_acum1[3],acc_raw_acum2[3];
 static int32_t gyr_raw_acum1[3],gyr_raw_acum2[3];
-int16_t gyr_offset1[3] = {0,0,0};
-int16_t gyr_offset2[3] = {0,0,0};
+float gyr_offset1[3] = {0.0f,0.0f,0.0f};
+float gyr_offset2[3] = {0.0f,0.0f,0.0f};
 volatile int16_t acc_offset[3] = {0, 0, 0};
 uint16_t calib_step = 0;
 float compute_time;
@@ -96,29 +109,49 @@ float compute_time;
 bool calib_enable = false; bool calib_occur = false;
 float gValue1[3],gValue2[3];
 float gyro1[3],gyro2[3];
+float mag1[3], mag2[3];
 float acc_test = 0;
+float mag_norm_test1 = 0, mag_norm_test2 = 0;
 float dac_bending = 0;
 float dac_twisting = 0;
 float test_compute1 = 0;
 float test_compute2 = 0;
 HAL_StatusTypeDef status;
 uint16_t i2c2_error = 0;
-float q1_E1S1[4], q2_E2S2[4];
-float R1_E1S1[3][3], R2_E2S2[3][3];
-static lsm6dsv_filt_settling_mask_t filt_settling_mask;
-lsm6dsv_all_sources_t all_sources1,all_sources2;
-stmdev_ctx_t dev_ctx1, dev_ctx2;
-HAL_StatusTypeDef status_i2c2;
+float quat1[4];
+float quat2[4], quat26D[4];
+mtb_bmx160_t bmx1,bmx2;
 uint32_t error_i2c2;
-static VQF6D vqf1;
-static VQF6D vqf2;
-Estimator estimator;
+static VQF9D vqf1;
+static VQF9D vqf2;
+Estimator estimator, estimator6D;
 CalibProcess IMUCalib;
-lsm6dsv_gy_full_scale_t fs1;
-lsm6dsv_gy_full_scale_t fs2;
-float twist_test = 0.0f;
-float bend_test = 0.0f;
-MadgwickFilter filter;
+float roll,pitch,yaw;
+float q_rel1[4],q_rel2[4],rot_angle;
+AccCalib Acc1Calib = {
+		.offset = {-79, 23, 131},
+		.gain = {0.00119681f, 0.00120320f, 0.00118941f}
+};
+AccCalib Acc2Calib = {
+		.offset = {-79, 23, 131},
+		.gain = {0.00119681f, 0.00120320f, 0.00118941f}
+};
+MagCalib Mag1Calib = {
+    .bias = {9.5611875f, 0.2016418f, -33.1208941f},
+    .A = {
+						{0.9856419f, -0.0059324f, 0.0029260f},
+						{-0.0059324f, 1.0837886f, -0.0144400f},
+						{0.0029260f, -0.0144400f, 0.9363617f}
+    }
+};
+MagCalib Mag2Calib = {
+    .bias = {9.2983912f, 4.7039156f, -30.8251576f},
+    .A = {
+						{1.1059572f, 0.0163781f, 0.0246195f},
+						{0.0163781f, 1.0037323f, 0.0962645f},
+						{0.0246195f, 0.0962645f, 0.9107625f}
+    }
+};
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -136,13 +169,14 @@ void SystemClock_Config(void);
   * @retval int
   */
 int main(void)
-{
+ {
 
   /* USER CODE BEGIN 1 */
 
   /* USER CODE END 1 */
 
   /* MCU Configuration--------------------------------------------------------*/
+	 
 
   /* Reset of all peripherals, Initializes the Flash interface and the Systick. */
   HAL_Init();
@@ -167,26 +201,34 @@ int main(void)
   MX_I2C2_Init();
   MX_TIM3_Init();
   MX_TIM4_Init();
+  MX_USB_DEVICE_Init();
   /* USER CODE BEGIN 2 */
 	HAL_TIM_Base_Start(&htim1);
 	HAL_TIM_Base_Start_IT(&htim2);
 	HAL_TIM_Base_Start(&htim4);
 	HAL_DAC_Start(&hdac, DAC_CHANNEL_1);
 	HAL_DAC_Start(&hdac, DAC_CHANNEL_2);
-	dev_ctx1.write_reg = writeI2CReg;
-	dev_ctx1.read_reg = readI2CReg;
-	dev_ctx1.handle = &hi2c1;
-	dev_ctx1.mdelay = delay_ms;
-	dev_ctx2.write_reg = writeI2CReg;
-	dev_ctx2.read_reg = readI2CReg;
-	dev_ctx2.handle = &hi2c2;
-	dev_ctx2.mdelay = delay_ms;
+	
+	status = mtb_bmx160_init_i2c(&bmx1, &hi2c1, MTB_BMX160_ADDRESS_DEFAULT);
+	status = mtb_bmx160_init_i2c(&bmx2, &hi2c2, MTB_BMX160_ADDRESS_DEFAULT);
+
 //	uint8_t i;
+//	for(i = 1; i < 128; i++)
+//	{
+//		 if(HAL_I2C_IsDeviceReady(&hi2c1, (i << 1), 1, 10) == HAL_OK) 
+//		 {
+//			 test_compute1 = i;
+//			 break;
+//     }
+//		 else
+//		 {
+//				i2c2_error = HAL_I2C_GetError(&hi2c1);
+//		 }
+//	}
 //	for(i = 1; i < 128; i++)
 //	{
 //		 if(HAL_I2C_IsDeviceReady(&hi2c2, (i << 1), 1, 10) == HAL_OK) 
 //		 {
-//			 test_compute1 = 99;
 //			 test_compute2 = i;
 //			 break;
 //     }
@@ -195,38 +237,17 @@ int main(void)
 //				i2c2_error = HAL_I2C_GetError(&hi2c2);
 //		 }
 //	}
-	lsm6dsv_device_id_get(&dev_ctx1, &whoAmI1);
- 	while(whoAmI1 != LSM6DSV_ID)
-	{
-		rst = I2C_BusRecovery(&hi2c1);
-		lsm6dsv_device_id_get(&dev_ctx1, &whoAmI1);
-	}
-	rst = lsm6dsv_sw_reset(&dev_ctx1);
-	delay_ms(10);
-	lsm6dsv_device_id_get(&dev_ctx2, &whoAmI2);
- 	while(whoAmI2 != LSM6DSV_ID)
-	{
-		rst = I2C_BusRecovery(&hi2c2);
-		lsm6dsv_device_id_get(&dev_ctx2, &whoAmI2);
-	}
-	rst = lsm6dsv_sw_reset(&dev_ctx2);
-	delay_ms(10);
-	/* Restore default configuration */
-	lsm6dsv_sw_por(&dev_ctx1);
-	delay_ms(10);
-	lsm6dsv_sw_por(&dev_ctx2);
-	delay_ms(10);
-	ConfigureIMU();
-	delay_ms(50);
-	CalibGyro();
-	VQF6D_Params p;
-	VQF6D_GetDefaultParams(&p);
-	VQF6D_Init(&vqf1, 0.01f, 0.01f, &p);
-	VQF6D_Init(&vqf2, 0.01f, 0.01f, &p);
-	InitEstimator(&estimator);
-	InitFilter(&filter);
+	CalibIMU();
+	VQF9D_Params p;
+	VQF9D_GetDefaultParams(&p);
+	VQF9D_Init(&vqf1, 0.01f, 0.01f, 0.01f, &p);
+	VQF9D_Init(&vqf2, 0.01f, 0.01f, 0.01f, &p);
+	
+//	InitEstimator(&estimator);
+	InitEstimator(&estimator6D);
 	InitCalibProcess(&IMUCalib);
 	HAL_TIM_Base_Start_IT(&htim3);
+	
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -234,7 +255,6 @@ int main(void)
   while (1)
   {
     /* USER CODE END WHILE */
-
     /* USER CODE BEGIN 3 */
   }
   /* USER CODE END 3 */
@@ -257,15 +277,14 @@ void SystemClock_Config(void)
   /** Initializes the RCC Oscillators according to the specified parameters
   * in the RCC_OscInitTypeDef structure.
   */
-  RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSI;
-  RCC_OscInitStruct.HSIState = RCC_HSI_ON;
-  RCC_OscInitStruct.HSICalibrationValue = RCC_HSICALIBRATION_DEFAULT;
+  RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSE;
+  RCC_OscInitStruct.HSEState = RCC_HSE_ON;
   RCC_OscInitStruct.PLL.PLLState = RCC_PLL_ON;
-  RCC_OscInitStruct.PLL.PLLSource = RCC_PLLSOURCE_HSI;
-  RCC_OscInitStruct.PLL.PLLM = 8;
+  RCC_OscInitStruct.PLL.PLLSource = RCC_PLLSOURCE_HSE;
+  RCC_OscInitStruct.PLL.PLLM = 4;
   RCC_OscInitStruct.PLL.PLLN = 168;
   RCC_OscInitStruct.PLL.PLLP = RCC_PLLP_DIV2;
-  RCC_OscInitStruct.PLL.PLLQ = 4;
+  RCC_OscInitStruct.PLL.PLLQ = 7;
   if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK)
   {
     Error_Handler();
@@ -287,190 +306,144 @@ void SystemClock_Config(void)
 }
 
 /* USER CODE BEGIN 4 */
-int32_t writeI2CReg(void *handle, uint8_t reg, const uint8_t *bufp, uint16_t len)
+
+bool GetCorrectedSensor(mtb_bmx160_t *bmx, float *corrected_acc, float *corrected_gyr, float *corrected_mag, 
+												AccCalib accOffset, float *gyr_offset, MagCalib magOffset)
 {
-	HAL_I2C_Mem_Write(handle, LSM6DSV_I2C_ADD_H, reg, I2C_MEMADD_SIZE_8BIT, (uint8_t*) bufp, len, 1000);
-	return 0;
-}
-int32_t readI2CReg(void *handle, uint8_t reg, uint8_t *bufp, uint16_t len)
-{
-	HAL_I2C_Mem_Read(handle, LSM6DSV_I2C_ADD_H, reg, I2C_MEMADD_SIZE_8BIT, bufp, len, 1000);
-	return 0;
-}
-void delay_ms(uint32_t ms)
-{
-	__HAL_TIM_SET_COUNTER(&htim1,0); 
-	while (__HAL_TIM_GET_COUNTER(&htim1) < ms*10);
-}
+		mtb_bmx160_data_t imu_data;
+		status = mtb_bmx160_read(bmx, &imu_data);
+		if (status != MTB_BMX160_OK) return 0;
+    corrected_acc[0] = (imu_data.accel.x - accOffset.offset[0])*accOffset.gain[0];
+    corrected_acc[1] = (imu_data.accel.y - accOffset.offset[1])*accOffset.gain[1];
+    corrected_acc[2] = (imu_data.accel.z - accOffset.offset[2])*accOffset.gain[2];
+		
+		corrected_gyr[0] = (imu_data.gyro.x - gyr_offset[0])*GYRO_CONST;
+    corrected_gyr[1] = (imu_data.gyro.y - gyr_offset[1])*GYRO_CONST;
+    corrected_gyr[2] = (imu_data.gyro.z - gyr_offset[2])*GYRO_CONST;
+//    
+//		corrected_mag[0] = imu_data.mag.x;
+//		corrected_mag[1] = imu_data.mag.y;
+//		corrected_mag[2] = imu_data.mag.z;
 
-void ConfigureIMU(void)
-{
-    /* Enable Block Data Update */
-    lsm6dsv_block_data_update_set(&dev_ctx1, PROPERTY_ENABLE);
-    lsm6dsv_xl_data_rate_set(&dev_ctx1, LSM6DSV_ODR_AT_1920Hz);
-    lsm6dsv_gy_data_rate_set(&dev_ctx1, LSM6DSV_ODR_AT_1920Hz);
+//		
+//		// CorrectMag
+		float v[3] = {
+				imu_data.mag.x - magOffset.bias[0],
+				imu_data.mag.y - magOffset.bias[1],
+				imu_data.mag.z - magOffset.bias[2]
+		};
 
-    /* Set full scale */
-    lsm6dsv_xl_full_scale_set(&dev_ctx1, LSM6DSV_4g);
-    lsm6dsv_gy_full_scale_set(&dev_ctx1, LSM6DSV_500dps);
-    /*Set mode*/
-    lsm6dsv_xl_mode_set(&dev_ctx1, LSM6DSV_XL_HIGH_PERFORMANCE_MD);
-    lsm6dsv_gy_mode_set(&dev_ctx1, LSM6DSV_GY_HIGH_PERFORMANCE_MD);
-    /* Configure filtering chain */
-    filt_settling_mask.drdy = PROPERTY_ENABLE;
-    filt_settling_mask.irq_xl = PROPERTY_ENABLE;
-    filt_settling_mask.irq_g = PROPERTY_ENABLE;
-    lsm6dsv_filt_settling_mask_set(&dev_ctx1, filt_settling_mask);
-	// Gyrocope LPF Bandwidth: 154Hz
-    lsm6dsv_filt_gy_lp1_set(&dev_ctx1, PROPERTY_ENABLE);
-    lsm6dsv_filt_gy_lp1_bandwidth_set(&dev_ctx1, LSM6DSV_GY_MEDIUM);
-	// Accelerometer LPF Bandwidth: 
-    lsm6dsv_filt_xl_lp2_set(&dev_ctx1, PROPERTY_ENABLE);
-    lsm6dsv_filt_xl_lp2_bandwidth_set(&dev_ctx1, LSM6DSV_XL_MEDIUM);
-		lsm6dsv_gy_full_scale_get(&dev_ctx1, &fs1);
-		 /* Enable Block Data Update */
-    lsm6dsv_block_data_update_set(&dev_ctx2, PROPERTY_ENABLE);
-    lsm6dsv_xl_data_rate_set(&dev_ctx2, LSM6DSV_ODR_AT_1920Hz);
-    lsm6dsv_gy_data_rate_set(&dev_ctx2, LSM6DSV_ODR_AT_1920Hz);
+		for (uint8_t j = 0; j < 3; j++)
+		{
+				corrected_mag[j] = 0.0f;
 
-    /* Set full scale */
-    lsm6dsv_xl_full_scale_set(&dev_ctx2, LSM6DSV_4g);
-    lsm6dsv_gy_full_scale_set(&dev_ctx2, LSM6DSV_500dps);
-    /*Set mode*/
-    lsm6dsv_xl_mode_set(&dev_ctx2, LSM6DSV_XL_HIGH_PERFORMANCE_MD);
-    lsm6dsv_gy_mode_set(&dev_ctx2, LSM6DSV_GY_HIGH_PERFORMANCE_MD);
-    lsm6dsv_filt_settling_mask_set(&dev_ctx2, filt_settling_mask);
-	// Gyrocope LPF Bandwidth: 154Hz
-    lsm6dsv_filt_gy_lp1_set(&dev_ctx2, PROPERTY_ENABLE);
-    lsm6dsv_filt_gy_lp1_bandwidth_set(&dev_ctx2, LSM6DSV_GY_MEDIUM);
-	// Accelerometer LPF Bandwidth: 
-    lsm6dsv_filt_xl_lp2_set(&dev_ctx2, PROPERTY_ENABLE);
-    lsm6dsv_filt_xl_lp2_bandwidth_set(&dev_ctx2, LSM6DSV_XL_MEDIUM);
-		lsm6dsv_gy_full_scale_get(&dev_ctx2, &fs2);
-
-}
-
-void GetRawSensor(stmdev_ctx_t *dev_ctx, int16_t *acc_raw, int16_t *gyro_raw)
-{
-    uint8_t buf[12];
-    HAL_StatusTypeDef status;
-
-    status = HAL_I2C_Mem_Read(dev_ctx->handle, LSM6DSV_I2C_ADD_H, LSM6DSV_OUTX_L_G, I2C_MEMADD_SIZE_8BIT, buf, 12, 10);
-
-    if(status != HAL_OK)
-    {
-				HAL_GPIO_TogglePin(GPIOD, GPIO_PIN_12);
-        return;
-    }
-
-    gyro_raw[0] = (int16_t)((uint16_t)buf[1] << 8 | buf[0]);
-    gyro_raw[1] = (int16_t)((uint16_t)buf[3] << 8 | buf[2]);
-    gyro_raw[2] = (int16_t)((uint16_t)buf[5] << 8 | buf[4]);
-
-    acc_raw[0] = (int16_t)((uint16_t)buf[7] << 8 | buf[6]);
-    acc_raw[1] = (int16_t)((uint16_t)buf[9] << 8 | buf[8]);
-    acc_raw[2] = (int16_t)((uint16_t)buf[11] << 8 | buf[10]);
-}
-
-void GetCorrectedSensor(stmdev_ctx_t *dev_ctx, float *corrected_acc, float *corrected_gyr, int16_t *gyr_offset)
-{
-		int16_t data_raw_acceleration[3] = {0, 0, 0};
-		int16_t data_raw_angular_rate[3] = {0, 0, 0};
-    GetRawSensor(dev_ctx, data_raw_acceleration, data_raw_angular_rate);
-
-    corrected_acc[0] = lsm6dsv_from_fs4_to_mg(data_raw_acceleration[0])*0.001f;
-    corrected_acc[1] = lsm6dsv_from_fs4_to_mg(data_raw_acceleration[1])*0.001f;
-    corrected_acc[2] = lsm6dsv_from_fs4_to_mg(data_raw_acceleration[2])*0.001f;
-	
-
-    corrected_gyr[0] = lsm6dsv_from_fs500_to_mdps(data_raw_angular_rate[0] - gyr_offset[0])*0.001f ;
-    corrected_gyr[1] = lsm6dsv_from_fs500_to_mdps(data_raw_angular_rate[1] - gyr_offset[1])*0.001f ;
-    corrected_gyr[2] = lsm6dsv_from_fs500_to_mdps(data_raw_angular_rate[2] - gyr_offset[2])*0.001f ;
-	
-		corrected_gyr[0] *= 0.0174533f;
-		corrected_gyr[1] *= 0.0174533f;
-		corrected_gyr[2] *= 0.0174533f;
+				for (uint8_t i = 0; i < 3; i++)
+				{
+						corrected_mag[j] +=
+								v[i] * magOffset.A[i][j];
+				}
+		}
+		return 1;
 }
 
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 {
-    if (htim->Instance == TIM2) 
-    {
-//				uint16_t dt = __HAL_TIM_GET_COUNTER(&htim4);
-//				compute_time = dt*0.001f;
-//				estimator.invSampleFreq = compute_time*0.001f;
-//				__HAL_TIM_SET_COUNTER(&htim4, 0);
-//				GetCorrectedSensor(&dev_ctx1,gValue1,gyro1, gyr_offset1);
-//				GetCorrectedSensor(&dev_ctx2,gValue2,gyro2, gyr_offset2);
-//				ComputeAngles(&estimator, gyro1, gyro2,gValue1, gValue2);	
-//				dac_bending = (uint16_t)(estimator.bending_angle*19.975f + 499.5f);
-//				dac_bending = (dac_bending > 4095)? 4095 : (dac_bending < 0) ? 0: dac_bending;
-//				dac_twisting = (uint16_t)(estimator.twist_angle*15.3653846f + 1021.92f);
-//				dac_twisting = (dac_twisting > 4095)? 4095 : (dac_twisting < 0) ? 0: dac_twisting;
-//				HAL_DAC_SetValue(&hdac,DAC_CHANNEL_1,DAC_ALIGN_12B_R, dac_bending);
-//				HAL_DAC_SetValue(&hdac,DAC_CHANNEL_2,DAC_ALIGN_12B_R, dac_twisting);
-//				cnt1s++;
-//				if(cnt1s > 100)
-//				{
-//					HAL_GPIO_TogglePin(GPIOD, GPIO_PIN_12);
-//					cnt1s = 0;
-//				}
-    }
 			if (htim->Instance == TIM3) 
 			{
 				//Get Data
-				GetCorrectedSensor(&dev_ctx1,gValue1,gyro1, gyr_offset1);
-				GetCorrectedSensor(&dev_ctx2,gValue2,gyro2, gyr_offset2);
-				ComputeAngles(&estimator, gyro1, gyro2,gValue1, gValue2);
-//				// Run VQF Sensor Fushion
-//				VQF6D_Update(&vqf1, gyro1, gValue1);
-//				VQF6D_GetQuat6D(&vqf1, q1_E1S1);
-////				VQF6D_QuatToRotMat(q1_E1S1, R1_E1S1);
-//				VQF6D_Update(&vqf2, gyro2, gValue2);
-//				VQF6D_GetQuat6D(&vqf2, q2_E2S2);
-////				VQF6D_QuatToRotMat(q2_E2S2, R2_E2S2);
-//				filter.qCurr.q0 = q2_E2S2[0];
-//				filter.qCurr.q1 = q2_E2S2[1];
-//				filter.qCurr.q2 = q2_E2S2[2];
-//				filter.qCurr.q3 = q2_E2S2[3];
-//				computeTwistBendAngles(&filter);
-//				UpdateJointAxis1(&IMUCalib, gyro1);
-//				if(!IMUCalib.u1_locked)
-//				{
-//					ComputeJointAxis1(&IMUCalib);
-//				}
-//				else if (!IMUCalib.u2_locked)
-//				{
-//						UpdateJointAxis2(&IMUCalib, gyro1, gyro2);
-//						ComputeJointAxis2(&IMUCalib);
-//				}
-//				else ComputeJ12Axis(&IMUCalib,gyro1, gyro2);
+				__HAL_TIM_SET_COUNTER(&htim4, 0);
+				if(GetCorrectedSensor(&bmx1, gValue1, gyro1, mag1, Acc1Calib, gyr_offset1, Mag1Calib))
+				{
+						VQF9D_Update(&vqf1, gyro1, gValue1, mag1);	
+				}
+				if(GetCorrectedSensor(&bmx2, gValue2, gyro2, mag2, Acc2Calib, gyr_offset2, Mag2Calib))
+				{
+						VQF9D_Update(&vqf2, gyro2, gValue2, mag2);
+				} 
+				mag_norm_test1 = sqrtf(mag1[0] * mag1[0] + mag1[1] * mag1[1] + mag1[2] * mag1[2]);
+				mag_norm_test2 = sqrtf(mag2[0] * mag2[0] + mag2[1] * mag2[1] + mag2[2] * mag2[2]);
+				//				// Run VQF Sensor Fushion
+				VQF9D_GetQuat9D(&vqf1, quat1);
+//				VQF9D_GetQuat9D(&vqf2, quat2);
+				VQF9D_GetQuat6D(&vqf2, quat26D);
+				if(estimator.zero_valid == 0)
+				{
+						if (++estimator.zero_wait >= 300U)
+						{
+//								EstimatorSetZero(&estimator, quat1, quat2);
+								estimator.zero_valid = 1U;
+								EstimatorSetZero(&estimator6D, quat1, quat26D);
+						}				
+				}
+				else
+				{
+//						RelativeQuat(estimator.quat2_zero,quat2,q_rel2);
+//						float dot = fabsf(estimator.quat2_zero[0]*quat2[0] + estimator.quat2_zero[1]*quat2[1]
+//															+ estimator.quat2_zero[2]*quat2[2] + estimator.quat2_zero[3]*quat2[3]);
+//						rot_angle = 2.0f*acosf(dot)*RAD2DEG;
+//						roll = atan2f(2.0f * (q_rel2[0]*q_rel2[1] + q_rel2[2]*q_rel2[3]),1.0f - 2.0f * (q_rel2[1]*q_rel2[1] + q_rel2[2]*q_rel2[2])) * RAD2DEG;
+//						float sinp = 2.0f * (q_rel2[0]*q_rel2[2] - q_rel2[3]*q_rel2[1]);
+//						sinp = ClampF(sinp, -1.0f, 1.0f);
+//						pitch = asinf(sinp) * RAD2DEG;
+//						yaw = atan2f(2.0f * (q_rel2[0]*q_rel2[3] + q_rel2[1]*q_rel2[2]),1.0f - 2.0f * (q_rel2[2]*q_rel2[2] + q_rel2[3]*q_rel2[3])) * RAD2DEG;
+//							ComputeAngles(&estimator,quat1, quat2);
+							ComputeAngles(&estimator6D,quat1,quat26D);
+//							static char tx_buf[160];
+//							int len = snprintf(tx_buf, sizeof(tx_buf),
+//									"M,%.6f,%.6f,%.6f\n",
+//									mag2[0],mag2[1],mag2[2]);
+//						int len = snprintf(tx_buf, sizeof(tx_buf),
+//								"Q,%.6f,%.6f,%.6f,%.6f,"
+//								"%.6f,%.6f,%.6f,%.6f,"
+//								"%.6f,%.6f,%.6f,%.6f\n",
+//								estimator.qrel_zero[0],estimator.qrel_zero[1],estimator.qrel_zero[2],estimator.qrel_zero[3],
+//								quat1[0], quat1[1], quat1[2], quat1[3],
+//								quat2[0], quat2[1], quat2[2], quat2[3]);
 
-//				twist_test = atan2(2.0f*(q1_E1S1[0]*q1_E1S1[1]+q1_E1S1[2]*q1_E1S1[3]), 1.0f-2.0f*(q1_E1S1[1]*q1_E1S1[1] + q1_E1S1[2]*q1_E1S1[2])) * 57.2957795f; // x axis
-//				twist_test = -twist_test;
-//				estimator.twist_angle = -filter.twist_angle;
-//				bend_test = asin(max(-1.0f,min(1.0f,2.0f*(q1_E1S1[0]*q1_E1S1[2]-q1_E1S1[3]*q1_E1S1[1]))))*57.2957795f; // y axis
-//				bend_test = -bend_test + 90.0f;
-//				estimator.bending_angle = -filter.bending_angle + 90.0f;
-//				float bias1[3];
-//				float bias2[3];
-//				float biasSigma1;
-//				float biasSigma2;
+//						int len = snprintf(tx_buf, sizeof(tx_buf),
+//								"G2,%.6f,%.6f,%.6f,"
+//								"Q1,%.6f,%.6f,%.6f,%.6f,"
+//								"Q2,%.6f,%.6f,%.6f,%.6f\n",
+//								gyro2[0],gyro2[1],gyro2[2],
+//								quat1[0], quat1[1], quat1[2], quat1[3],
+//								quat2[0], quat2[1], quat2[2], quat2[3]);
+//							if (len > 0 && len < sizeof(tx_buf))
+//							{
+//									CDC_Transmit_FS((uint8_t *)tx_buf, (uint16_t)len);
+//							}
+//				
+						dac_bending = (uint16_t)(estimator6D.bending_angle*19.975f + 499.5f);
+						dac_bending = (dac_bending > 4095)? 4095 : (dac_bending < 0) ? 0: dac_bending;
+						dac_twisting = (uint16_t)(estimator6D.twist_angle*15.3653846f + 1021.92f);
+						dac_twisting = (dac_twisting > 4095)? 4095 : (dac_twisting < 0) ? 0: dac_twisting;
+						HAL_DAC_SetValue(&hdac,DAC_CHANNEL_1,DAC_ALIGN_12B_R, dac_bending);
+						HAL_DAC_SetValue(&hdac,DAC_CHANNEL_2,DAC_ALIGN_12B_R, dac_twisting);
+						cnt1s++;
+						if(cnt1s > 100)
+						{
+							HAL_GPIO_TogglePin(GPIOD, GPIO_PIN_12);
+							cnt1s = 0;
+						}
+					
+//						UpdateJointAxis1(&IMUCalib, gyro2);
+//						if(!IMUCalib.u1_locked)
+//						{
+//							ComputeJointAxis1(&IMUCalib);
+//							if(IMUCalib.u1_confidence > 0.995) IMUCalib.u1_locked = 1;
+//						}
+//						else if (!IMUCalib.u2_locked)
+//						{
+//								float q1_dot = Dot3(IMUCalib.u1,gyro2);
+//								q1_dot = (q1_dot < 0) ? -q1_dot : q1_dot;
+//								UpdateJointAxis2(&IMUCalib, q1_dot, gyro2);
+//								ComputeJointAxis2(&IMUCalib);
+//						}
 
-//				float gyro1_corr[3];
-//				float gyro2_corr[3];
-
-//				VQF6D_GetBiasEstimate(&vqf1, bias1, &biasSigma1);
-//				VQF6D_GetBiasEstimate(&vqf2, bias2, &biasSigma2);
-
-//			test_compute1 = atan2f(estimator.ee_omega_meas[0],estimator.ee_omega_meas[1]) * 57.2957795f;
-//			test_compute2 = cosf(estimator.q2_pred)*estimator.ee_omega_meas[0] - sinf(estimator.q2_pred)*estimator.ee_omega_meas[1];
-				
-				acc_test = sqrt(gValue2[0]*gValue2[0] + gValue2[1]*gValue2[1] + gValue2[2]*gValue2[2]);
-
+					uint16_t dt = __HAL_TIM_GET_COUNTER(&htim4);
+					compute_time = dt*0.001f;
 			}
+	}	
 }
-
 void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
 {
   if(GPIO_Pin == GPIO_PIN_0) 
@@ -479,7 +452,7 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
   }
 }
 
-void CalibGyro(void)
+void CalibIMU(void)
 {
 		calib_step = 0;
 		calib_occur = true;
@@ -493,25 +466,27 @@ void CalibGyro(void)
 				if(calib_step < 1000)
 				{
 						__HAL_TIM_SET_COUNTER(&htim4, 0);
-						int16_t data_raw_accelerometer[3], data_raw_angular_rate[3];
-					  GetRawSensor(&dev_ctx1, data_raw_accelerometer, data_raw_angular_rate);
-						gyr_raw_acum1[0] += data_raw_angular_rate[0];
-						gyr_raw_acum1[1] += data_raw_angular_rate[1];
-						gyr_raw_acum1[2] += data_raw_angular_rate[2];
+						float data_raw_accelerometer[3], data_raw_angular_rate[3];	  
+						mtb_bmx160_data_t imu_data1,imu_data2;
+						status = mtb_bmx160_read(&bmx1, &imu_data1);
+						if (status == !MTB_BMX160_OK) return;
+						gyr_raw_acum1[0] += imu_data1.gyro.x;
+						gyr_raw_acum1[1] += imu_data1.gyro.y;
+						gyr_raw_acum1[2] += imu_data1.gyro.z;
 					
-						acc_raw_acum1[0] += data_raw_accelerometer[0];
-						acc_raw_acum1[1] += data_raw_accelerometer[1];
-						acc_raw_acum1[2] += data_raw_accelerometer[2];
-	
-						GetRawSensor(&dev_ctx2, data_raw_accelerometer, data_raw_angular_rate);
-						gyr_raw_acum2[0] += data_raw_angular_rate[0];
-						gyr_raw_acum2[1] += data_raw_angular_rate[1];
-						gyr_raw_acum2[2] += data_raw_angular_rate[2];
+						acc_raw_acum1[0] += imu_data1.accel.x;
+						acc_raw_acum1[1] += imu_data1.accel.y;
+						acc_raw_acum1[2] += imu_data1.accel.z;
 					
-						acc_raw_acum2[0] += data_raw_accelerometer[0];
-						acc_raw_acum2[1] += data_raw_accelerometer[1];
-						acc_raw_acum2[2] += data_raw_accelerometer[2];
+						status = mtb_bmx160_read(&bmx2, &imu_data2);
+						if (status == !MTB_BMX160_OK) return;
+						gyr_raw_acum2[0] += imu_data2.gyro.x;
+						gyr_raw_acum2[1] += imu_data2.gyro.y;
+						gyr_raw_acum2[2] += imu_data2.gyro.z;
 					
+						acc_raw_acum2[0] += imu_data2.accel.x;
+						acc_raw_acum2[1] += imu_data2.accel.y;
+						acc_raw_acum2[2] += imu_data2.accel.z;
 						calib_step++;
 						
 				}
@@ -521,27 +496,15 @@ void CalibGyro(void)
 						gyr_offset1[1] = (float)(gyr_raw_acum1[1])/(float)calib_step;
 						gyr_offset1[2] = (float)(gyr_raw_acum1[2])/(float)calib_step;
 					
+						acc_offset[0] = (float)(acc_raw_acum1[0])/(float)calib_step;
+						acc_offset[1] = (float)(acc_raw_acum1[1])/(float)calib_step;
+						acc_offset[2] = (float)(acc_raw_acum1[2])/(float)calib_step;
+					
 						gyr_offset2[0] = (float)(gyr_raw_acum2[0])/(float)calib_step;
 						gyr_offset2[1] = (float)(gyr_raw_acum2[1])/(float)calib_step;
 						gyr_offset2[2] = (float)(gyr_raw_acum2[2])/(float)calib_step;
-					
-						estimator.g10[0] = ((float)(acc_raw_acum1[0])/calib_step)*0.122f*0.001f;
-						estimator.g10[1] = ((float)(acc_raw_acum1[1])/calib_step)*0.122f*0.001f;
-						estimator.g10[2] = ((float)(acc_raw_acum1[2])/calib_step)*0.122f*0.001f;	
-						float norm_g10 = sqrt(estimator.g10[0]*estimator.g10[0] + estimator.g10[1]*estimator.g10[1] + estimator.g10[2]*estimator.g10[2]);
-						estimator.g10[0] /= norm_g10;
-						estimator.g10[1] /= norm_g10;
-						estimator.g10[2] /= norm_g10;
-
-						estimator.g20[0] = ((float)(acc_raw_acum2[0])/calib_step)*0.122f*0.001;
-						estimator.g20[1] = ((float)(acc_raw_acum2[1])/calib_step)*0.122f*0.001f;
-						estimator.g20[2] = ((float)(acc_raw_acum2[2])/calib_step)*0.122f*0.001;	
-						float norm_g20 = sqrt(estimator.g20[0]*estimator.g20[0] + estimator.g20[1]*estimator.g20[1] + estimator.g20[2]*estimator.g20[2]);
-						estimator.g20[0] /= norm_g20;
-						estimator.g20[1] /= norm_g20;
-						estimator.g20[2] /= norm_g20;
-				
 						calib_occur = false;
+
 				}
 				uint16_t dt = __HAL_TIM_GET_COUNTER(&htim4);
 				compute_time = dt*0.001f;
@@ -645,14 +608,14 @@ recovery_failed:
     }
     return HAL_ERROR;
 }
-float min(float a,float b)
-{
-	return (a > b)? b : a;
-}
-float max(float a,float b)
-{
-	return (a>b)? a : b;
-}
+//float min(float a,float b)
+//{
+//	return (a > b)? b : a;
+//}
+//float max(float a,float b)
+//{
+//	return (a>b)? a : b;
+//}
 /* USER CODE END 4 */
 
 /**
